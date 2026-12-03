@@ -1,0 +1,61 @@
+{
+  "enabled_repos": [
+    "*"
+  ],
+  "default_branch": "origin/main",
+  "rules_files": [
+    ".coderabbit.yaml"
+  ],
+  "extra_rules_files": [
+    "rules/csync_checks.md"
+  ],
+  "exclude": [],
+  "max_diff_chars": 120000,
+  "claude": {
+    "model": null,
+    "effort": "high",
+    "verify_effort": "medium",
+    "max_budget_usd": 3,
+    "timeout_seconds": 600
+  },
+  "verify": true,
+  "fix": {
+    "mode": "auto",
+    "post_fix_command": "./scripts/verify.sh --changed",
+    "after_fix": "commit_and_push"
+  },
+  "scanners": {
+    "gitleaks": true,
+    "semgrep": true,
+    "bandit": true
+  },
+  "block_on": [
+    "critical"
+  ],
+  "block_on_secrets": true,
+  "fail_open": true,
+  "block_on_csync": false,
+  "csync": {
+    "repos": [
+      "*"
+    ],
+    "enabled": true,
+    "block": false,
+    "main_status": true,
+    "import_check": true,
+    "max_candidates": 40,
+    "protected_paths": [
+      "scripts/*",
+      "docker/start.sh",
+      ".github/*",
+      "CODEOWNERS"
+    ],
+    "extra_patterns": [],
+    "extra_known_strings": []
+  },
+  "coderabbit_watch": {
+    "enabled": true,
+    "timeout_minutes": 30
+  },
+  "review_passes": 2
+}

@@ -1,0 +1,6 @@
+.state/
+reports/
+__pycache__/
+.disabled
+config.local.json
+rules/local/
