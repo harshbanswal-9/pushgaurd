@@ -199,7 +199,7 @@ the reviewer made more tool calls to read what it no longer had.
 |---|---|---|
 | 1 file, 26 lines | $0.64 | ~1 min |
 | 4 files, 97 lines | $0.80 | ~1.5 min |
-| 15 files, 186 lines | $3.95 | ~4 min |
+| 15 files, 186 lines | $3.71 | ~4 min |
 | Whole PR, 37 to 123 files | $3.50 to $8.60 | 4 to 5.5 min |
 | Same commits pushed again | $0 | instant |
 
