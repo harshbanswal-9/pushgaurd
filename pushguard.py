@@ -1103,6 +1103,30 @@ def commit_fixes(repo, res, before_dirty, message="fix: address pre-push review 
     return git(repo, "rev-parse", "HEAD")
 
 
+def push_mode(cfg):
+    """manual (default): commit the fixes and stop, you run `git push`. auto: push the fixed branch for you."""
+    return "auto" if str(cfg.get("push", {}).get("mode", "manual")).lower() == "auto" else "manual"
+
+
+def remember_reviewed(repo, branch, sha):
+    """Record a tip that passed (or was fixed by) the pipeline, so the next push doesn't review it again."""
+    spath = state_path(repo_name(repo), branch)
+    state = load_state(spath)
+    tips = [t for t in state.get("reviewed_tips", []) if t != sha] + [sha]
+    state["reviewed_tips"] = tips[-20:]
+    save_state(spath, state)
+
+
+def reviewed_base(repo, branch, base, local_sha):
+    """Newest reviewed tip between base and local_sha, if any: only commits after it need a review."""
+    for tip in reversed(load_state(state_path(repo_name(repo), branch)).get("reviewed_tips", [])):
+        if not object_exists(repo, tip):
+            continue
+        if tip == local_sha or (is_ancestor(repo, tip, local_sha) and is_ancestor(repo, base, tip)):
+            return tip
+    return None
+
+
 def push_fixed(repo, push):
     """Push the branch with the fix commit from inside the pre-push hook."""
     args = ["git", "push", push["remote"], f"HEAD:{push['remote_ref']}"]
@@ -1140,7 +1164,7 @@ def handle(repo, cfg, res, can_fix, push=None):
             res["cached"] = False
             show(res, fixed=True, cfg=cfg)
             if set(git(repo, "diff", "--name-only").splitlines()) - before_dirty:
-                if not push or fcfg.get("after_fix", "commit_and_push") != "commit_and_push":
+                if not push or fcfg.get("after_fix", "commit") == "stop":
                     say(color("Fixes are in your working tree. Check them with `git diff`, commit, then push again.",
                               "1;33"))
                     return 1
@@ -1189,7 +1213,7 @@ def fix_and_commit(repo, cfg, res, can_fix, message):
     show(res, fixed=True, cfg=cfg)
     if not set(git(repo, "diff", "--name-only").splitlines()) - before_dirty:
         return None, None
-    if fcfg.get("after_fix", "commit_and_push") != "commit_and_push":
+    if fcfg.get("after_fix", "commit") == "stop":
         say(color("Fixes are in your working tree (fix.after_fix is \"stop\"). Check them with `git diff`, "
                   "commit, then push again.", "1;33"))
         return 1, None
@@ -1217,7 +1241,7 @@ def gate(res, cfg, what):
 
 def run_push_pipeline(repo, cfg, base, local_sha, mode, branch, push, can_fix):
     """Phase 1 CSync: check -> fix -> check again. Phase 2 review: review -> verify -> fix.
-    Phase 3: push (the fixed branch if anything was committed) and watch for CodeRabbit."""
+    Phase 3: push.mode manual stops after committing fixes; auto pushes the fixed branch. Then watch CodeRabbit."""
     head, commits = local_sha, []
     if csync_on(repo, cfg) and csync_files(repo, base, head, cfg.get("default_branch", "origin/main")):
         say(color(f"━━ Phase 1/3 · CSync pre-push checks · {base[:9]}..{head[:9]}", "1"))
@@ -1251,12 +1275,20 @@ def run_push_pipeline(repo, cfg, base, local_sha, mode, branch, push, can_fix):
         if code:
             return code
     say(color("━━ Phase 3/3 · push", "1"))
+    remember_reviewed(repo, branch, head)
     if not commits:
         start_coderabbit_watch(repo, cfg, push, local_sha, branch)
         return 0  # nothing changed: git continues with your push
+    shas = ", ".join(c[:9] for c in commits)
+    if push_mode(cfg) == "manual":
+        say(color(f"Added {len(commits)} fix commit(s) on top of your branch ({shas}). Nothing was pushed "
+                  "(push.mode is \"manual\").", "1;32"))
+        say(color(f"Check them with `git show {commits[-1][:9]}`, then run `git push` yourself. That push skips "
+                  "the review, because these commits were just reviewed.", "1;33"))
+        say(color("Git will now say \"failed to push\": that is pushguard stopping the push on purpose.", "2"))
+        return 1
     if push_fixed(repo, push):
-        say(color(f"Pushed your commits plus {len(commits)} fix commit(s) ({', '.join(c[:9] for c in commits)}).",
-                  "1;32"))
+        say(color(f"Pushed your commits plus {len(commits)} fix commit(s) ({shas}).", "1;32"))
         say(color("Git will now say the original push \"failed\": ignore that, the fixed branch is already on "
                   "GitHub.", "1;33"))
         start_coderabbit_watch(repo, cfg, push, head, branch)
@@ -1448,6 +1480,7 @@ def cmd_toggle(args, cfg):
         say(f"pushguard: {'OFF (pushguard on to enable)' if DISABLED_FLAG.exists() else 'ON'}; "
             f"shell hook {'installed' if hooked else 'NOT installed in this shell (run ./install.sh)'}; "
             f"fix.mode {cfg.get('fix', {}).get('mode')}, after_fix {cfg.get('fix', {}).get('after_fix')}, "
+            f"push.mode {push_mode(cfg)}, "
             f"csync.block {cfg.get('csync', {}).get('block')}")
     return 0
 
@@ -1473,8 +1506,16 @@ def cmd_hook(args, cfg):
         base, mode = plan_hook_range(repo, local_sha, remote_sha, default_branch)
         push = {"remote": args.remote or "origin", "remote_ref": remote_ref, "remote_sha": remote_sha,
                 "rewritten": mode.startswith("full (history")}
+        branch = local_ref[len("refs/heads/"):]
+        seen = reviewed_base(repo, branch, base, local_sha)
+        if seen == local_sha:
+            say(color(f"pushguard: {local_sha[:9]} was already reviewed, pushing without a new review.", "2"))
+            start_coderabbit_watch(repo, cfg, push, local_sha, branch)
+            continue
+        if seen:
+            base, mode = seen, mode + ", new commits since the last review"
         try:
-            if run_push_pipeline(repo, cfg, base, local_sha, mode, local_ref[len("refs/heads/"):], push,
+            if run_push_pipeline(repo, cfg, base, local_sha, mode, branch, push,
                                  can_fix=(local_sha == head_now)) != 0:
                 status = 1
         except (RuntimeError, subprocess.TimeoutExpired) as exc:

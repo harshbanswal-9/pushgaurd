@@ -22,7 +22,7 @@
   "fix": {
     "mode": "auto",
     "post_fix_command": "./scripts/verify.sh --changed",
-    "after_fix": "commit_and_push"
+    "after_fix": "commit"
   },
   "scanners": {
     "gitleaks": true,
@@ -57,5 +57,8 @@
     "enabled": true,
     "timeout_minutes": 30
   },
-  "review_passes": 2
+  "review_passes": 2,
+  "push": {
+    "mode": "manual"
+  }
 }
