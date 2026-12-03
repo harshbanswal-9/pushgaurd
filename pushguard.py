@@ -31,7 +31,7 @@ CONFIG_PATH = HOME_DIR / "config.json"
 STATE_DIR = Path(os.environ.get("PUSHGUARD_STATE_DIR") or os.environ.get("AI_REVIEWER_STATE_DIR") or HOME_DIR / ".state")
 REPORT_DIR = Path(os.environ.get("PUSHGUARD_REPORT_DIR") or os.environ.get("AI_REVIEWER_REPORT_DIR") or HOME_DIR / "reports")
 ZERO = "0" * 40
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 SEVERITIES = ["critical", "major", "minor"]
 CATEGORIES = ["bug", "security", "csync", "repo-rule", "performance", "other"]
 
@@ -607,6 +607,88 @@ REVIEW_CHECKLIST = {
 }
 
 
+# Extra questions per kind of file. Projects add their own lists with review.areas.<area>.rules_files.
+AREA_CHECKLIST = {
+    "frontend": """For every changed component, hook and handler, ask:
+F1. While a request is pending: can the user submit twice, page, switch item or close the panel?
+    Are edits typed during a save overwritten by the response? Does a late response close or
+    change a dialog, selection or banner that now belongs to a different item?
+F2. When a request fails: is the error shown with a way to retry, or does it look like "no
+    results", a blank panel or a disabled control? Check every query's error path, not only one.
+F3. When the selected item, period, page or source data changes: are drafts, open editors,
+    pickers, searches and selections reset or re-derived (key, effect dependencies)? Does
+    useState(initialFromProps) keep stale values?
+F4. Unsaved changes: do navigation, version switches and close buttons go through the
+    unsaved-changes guard? Does Cancel restore exactly the saved state?
+F5. Keyboard and accessibility: can every new control be reached and operated by keyboard?
+    Do roles match the keyboard behaviour? Is focus restored after a row, note or dialog is
+    removed or closed? Are inputs linked to their error text? Is text contrast sufficient?
+F6. Lists and search: does search or selection cover every page, not only the first? Are list
+    keys stable ids, not positions? Do sizes come from measurement, not assumed pixel values?
+F7. Values: units, time zones, formats and labels match what the backend returns and what the
+    user's settings say; read-only views use the same formatting as editable ones.""",
+    "backend": """For every changed endpoint, service, model, migration and seed, ask:
+B1. Check-then-write: can two requests pass the same check before either writes? Is the read
+    and the write in one transaction, with a unique constraint or lock where it matters?
+B2. Dates: time zones, DST, overnight spans, inclusive/exclusive period ends, and the
+    configuration version in force on that date (not today's or the earliest).
+B3. Derived data: after this write, are stored totals, balances, generated rows and caches that
+    depend on it recomputed, retired or restored symmetrically?
+B4. Bad input: does it get 422 (invalid) or 409 (conflict) instead of a 500? Are the status codes
+    and fields documented in the OpenAPI description true?
+B5. Scale: unbounded reads, loading every row to count or check existence, per-row queries,
+    silent caps that drop data, missing indexes for new filters.
+B6. Schema and seeds: does an existing database get the change (migration or backfill), not only
+    a fresh one? Are seed ids and references still consistent?
+B7. Deletes and type changes: what happens to rows that reference the changed row?
+B8. Tests: fixed dates that will expire, missing cleanup, global settings not restored, asserts
+    that no longer test the change.""",
+    "docs": """For every changed document, ask:
+D1. Is a behaviour that depends on configuration stated as always true?
+D2. Does a new fact leave an older conflicting statement elsewhere in the same file or docs?
+D3. Do status, tracker, index and coverage files that list this item still agree with it?
+D4. Do links, paths, ids and labels point at things that exist and match the code?
+D5. Are limitations recorded where the repository says they belong?
+D6. Was a generated file edited by hand instead of regenerated? Does the Markdown render?""",
+}
+
+
+def file_area(path, cfg):
+    for area, spec in cfg.get("review", {}).get("areas", {}).items():
+        if any(fnmatch.fnmatch(path, g) for g in spec.get("globs", [])):
+            return area
+    return "other"
+
+
+def area_rules(area, cfg):
+    """The built-in questions for an area plus the project's own pattern lists for it."""
+    parts = [AREA_CHECKLIST.get(area, "")]
+    for name in cfg.get("review", {}).get("areas", {}).get(area, {}).get("rules_files", []):
+        p = Path(name) if Path(name).is_absolute() else HOME_DIR / name
+        if p.exists():
+            parts.append(f"Defect patterns this repository has had before ({area}). Use them as questions to "
+                         f"ask of the new code; report only what the code really does:\n{p.read_text()}")
+    return "\n\n".join(x for x in parts if x)
+
+
+def plan_passes(files, cfg):
+    """Split a push into review passes. Small pushes: one group of files, reviewed by review_passes
+    focused passes. Big pushes: groups of at most max_files_per_pass files of one area each."""
+    rcfg = cfg.get("review", {})
+    per = max(1, int(rcfg.get("max_files_per_pass", 12)))
+    if len(files) <= per:
+        return [files]
+    by_area = {}
+    for f in files:
+        by_area.setdefault(file_area(f, cfg), []).append(f)
+    max_passes = max(1, int(rcfg.get("max_passes", 8)))
+    while True:
+        groups = [fs[i:i + per] for fs in by_area.values() for i in range(0, len(fs), per)]
+        if len(groups) <= max_passes:
+            return groups
+        per += 2
+
+
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
@@ -694,9 +776,14 @@ def rules_text(repo, cfg):
             text = p.read_text().split("<workflow>")[0]  # checks only, not the manual steps
             rules.append(f"<file name=\"{p.name}\">\nApply these checks to the lines this push adds. "
                          f"Report a likely CSync failure with category csync.\n{text}\n</file>")
-    if (repo / "AGENTS.md").exists():
-        rules.append("AGENTS.md in the repository root holds the full conventions. "
-                     "Read the relevant section when a change touches them.")
+    budget = int(cfg.get("review", {}).get("repo_docs_max_chars", 50000))
+    for name in cfg.get("review", {}).get("repo_docs", ["AGENTS.md", "CLAUDE.md"]):
+        p = repo / name
+        if p.exists() and budget > 0:
+            text = p.read_text(errors="replace")[:budget]
+            budget -= len(text)
+            rules.append(f"<file name=\"{name}\">\nThe repository's own conventions: a change that breaks one "
+                         f"is a defect.\n{text}\n</file>")
     return "\n".join(rules) or "none"
 
 
@@ -718,16 +805,16 @@ def review_prompt(repo, ctx):
     if ctx["omitted"]:
         omitted = ("\nLeft out of the diff for size; inspect with "
                    f"`git diff {ctx['base'][:12]} {ctx['head'][:12]} -- <file>`:\n" + "\n".join(ctx["omitted"]))
-    return f"""Review mode: {ctx['mode']}
+    return f"""<repository_rules>
+{ctx['rules']}
+</repository_rules>
+
+Review mode: {ctx['mode']}
 Range: {ctx['base'][:12]}..{ctx['head'][:12]} on branch {ctx['branch']}
 
 <commits>
 {ctx['commits']}
 </commits>
-
-<repository_rules>
-{rules_text(repo, ctx['cfg'])}
-</repository_rules>
 
 <scanner_findings_already_reported>
 {numbered(ctx['scanner'])}
@@ -890,22 +977,37 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
         candidates, certain, csync_info = stage_csync(repo, cfg, base, head, default_branch)
     say(color("  2/4 scanners…", "2"))
     scanner, scanner_status = run_scanners(repo, base, head, files, cfg) if files else ([], {})
-    diff, omitted = build_diff(repo, base, head, files, cfg.get("max_diff_chars", 120000))
     commits = git(repo, "log", "--no-merges", "--format=%h %s", f"{base}..{head}") or "(merge only)"
     ctx = {"cfg": cfg, "mode": mode, "base": base, "head": head, "branch": branch, "commits": commits,
-           "diff": diff, "omitted": omitted, "scanner": scanner + candidates + certain,
+           "rules": rules_text(repo, cfg), "scanner": scanner + candidates + certain,
            "previous": state.get("open_findings", [])}
 
     review, cost = {"findings": [], "resolved_previous": [], "summary": "Only CSync checks ran (no reviewable code)."}, 0.0
     if files:
-        focuses = (list(REVIEW_CHECKLIST.values()) if cfg.get("review_passes", 2) >= 2
-                   else ["\n".join(REVIEW_CHECKLIST.values())])
-        say(color(f"  3/4 Claude review ({len(focuses)} pass(es) in parallel)…", "2"))
+        jobs = []
+        groups = plan_passes(files, cfg)
+        max_chars = cfg.get("max_diff_chars", 120000)
+        for group in groups:
+            areas = sorted({file_area(f, cfg) for f in group})
+            extra = "\n\n".join(area_rules(a, cfg) for a in areas)
+            diff, omitted = build_diff(repo, base, head, group, max_chars)
+            others = [f for f in files if f not in group]
+            note = ("" if not others else "\n\nOther files in this push are reviewed in separate passes. Read them "
+                    "when you need to check a contract, but report only defects in the files of this diff:\n"
+                    + "\n".join(others[:200]))
+            prompt = review_prompt(repo, dict(ctx, diff=diff, omitted=omitted)) + note
+            if len(groups) == 1 and cfg.get("review_passes", 2) >= 2:
+                focuses = list(REVIEW_CHECKLIST.values())
+                focuses[-1] += "\n\n" + extra
+            else:
+                focuses = ["\n".join(REVIEW_CHECKLIST.values()) + "\n\n" + extra]
+            jobs += [(f, prompt) for f in focuses]
+        say(color(f"  3/4 Claude review ({len(jobs)} pass(es) over {len(groups)} group(s) of files)…", "2"))
         from concurrent.futures import ThreadPoolExecutor
-        base_prompt = review_prompt(repo, ctx)
-        with ThreadPoolExecutor(len(focuses)) as ex:
-            outs = list(ex.map(lambda f: claude(repo, REVIEW_SYSTEM, f"<focus>\n{f}\n</focus>\n\n{base_prompt}",
-                                                REVIEW_SCHEMA, cfg), focuses))
+        par = max(1, int(cfg.get("review", {}).get("parallel", 4)))
+        with ThreadPoolExecutor(min(par, len(jobs))) as ex:
+            outs = list(ex.map(lambda j: claude(repo, REVIEW_SYSTEM, f"{j[1]}\n\n<focus>\n{j[0]}\n</focus>",
+                                                REVIEW_SCHEMA, cfg), jobs))
         review = {"findings": [x for o, _ in outs for x in o["findings"]],
                   "resolved_previous": sorted({r for o, _ in outs for r in o.get("resolved_previous", [])}),
                   "summary": " ".join(o.get("summary", "") for o, _ in outs).strip()}

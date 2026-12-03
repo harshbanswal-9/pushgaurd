@@ -67,7 +67,9 @@ first push of a branch, or after a rebase, it reviews the whole branch.
 **Phase 2: Code review**
 
 1. Scan with gitleaks, semgrep and bandit (whichever are installed).
-2. Review: Claude reads the change against `.coderabbit.yaml` and the CSync checklist.
+2. Review: Claude reads the change against `.coderabbit.yaml`, `AGENTS.md`, the CSync
+   checklist and a question list for each kind of file (frontend, backend, docs). Pushes
+   over 30 files are split into up to 4 groups, so each pass looks at fewer files.
 3. Verify: a second Claude pass asks of each finding: is it real, does it need fixing, is
    the severity right?
 4. Fix the confirmed ones, run `fix.post_fix_command`, and commit as
@@ -119,6 +121,11 @@ gitignored), so `git pull` never conflicts with them. Keep project checklists in
 | `fix.after_fix` | `commit` | `stop`: leave the fixes uncommitted for you to check |
 | `fix.post_fix_command` | `./scripts/verify.sh --changed` | Must pass before fixes are committed |
 | `review_passes` | `2` | Parallel review passes; `1` costs about half |
+| `review.max_files_per_pass` | `30` | Bigger pushes are split into groups of files by kind (frontend, backend, docs), one pass each |
+| `review.max_passes` / `parallel` | `4` / `4` | Most passes per push, and how many run at once |
+| `review.repo_docs` | `AGENTS.md`, `CLAUDE.md` | Repo convention files given to the review (up to `repo_docs_max_chars`) |
+| `review.areas.<area>.globs` | by file extension | Which files count as frontend, backend or docs |
+| `review.areas.<area>.rules_files` | `[]` | Your project's own defect patterns for that kind of file (put them in `rules/local/`) |
 | `verify` | `true` | Run the verify pass |
 | `block_on` | `["critical"]` | Review severities that ask "Push anyway?" when unfixed |
 | `block_on_secrets` | `true` | A gitleaks hit asks "Push anyway?" (secrets are never auto-fixed) |
@@ -165,6 +172,21 @@ same defect.
 | Now, `review_passes: 1` | 10 of 69 (14%) | 6 of 18 (33%) | ~$2.03 | ~4 min |
 
 On the 12 PRs used for tuning, it went from 14 to 49 of 120 (Majors: 7 to 17 of 33).
+
+**Round 2: learned patterns** (6 new PRs, none seen before). The review now also gets a
+question list per kind of file, the repo's `AGENTS.md`, and splits big pushes into groups.
+Projects can add defect patterns learned from their own review history
+(`review.areas.<area>.rules_files`).
+
+| | Found | Majors found | Minors found | Cost per PR | Time per PR |
+|---|---|---|---|---|---|
+| Before (round 1 version) | 23 of 58 (40%) | 8 of 17 (47%) | 15 of 41 (37%) | $4.17 | 5.0 min |
+| Up to 8 groups per push | 23 of 58 (40%) | 10 of 17 (59%) | 13 of 41 (32%) | $8.51 | 5.8 min |
+| **Now: up to 4 groups** | **27 of 58 (47%)** | **10 of 17 (59%)** | **17 of 41 (41%)** | $5.77 | 4.6 min |
+
+Most of the cost is the review passes themselves. Each one makes about 22 tool calls
+(reading and searching files), and every call re-reads the whole conversation so far, so
+more passes cost almost proportionally more.
 
 **In short:** pushguard finds about half of the Majors CodeRabbit raises in its first
 round. That makes it a good fallback when CodeRabbit is rate limited, but not a

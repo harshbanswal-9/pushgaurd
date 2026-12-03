@@ -60,5 +60,52 @@
   "review_passes": 2,
   "push": {
     "mode": "manual"
+  },
+  "review": {
+    "max_files_per_pass": 30,
+    "max_passes": 4,
+    "parallel": 4,
+    "repo_docs": [
+      "AGENTS.md",
+      "CLAUDE.md"
+    ],
+    "repo_docs_max_chars": 50000,
+    "areas": {
+      "frontend": {
+        "globs": [
+          "*.tsx",
+          "*.ts",
+          "*.jsx",
+          "*.js",
+          "*.vue",
+          "*.svelte",
+          "*.css",
+          "*.scss"
+        ],
+        "rules_files": []
+      },
+      "backend": {
+        "globs": [
+          "*.py",
+          "*.go",
+          "*.java",
+          "*.rb",
+          "*.rs",
+          "*.sql",
+          "*.cs",
+          "*.php"
+        ],
+        "rules_files": []
+      },
+      "docs": {
+        "globs": [
+          "*.md",
+          "*.mdx",
+          "*.rst",
+          "*.txt"
+        ],
+        "rules_files": []
+      }
+    }
   }
 }
