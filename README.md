@@ -6,12 +6,20 @@ no API key is needed. Install it once and it works in every repo, with no setup 
 
 On each push:
 
-1. **Code review.** Scanners run, then a Claude review, then a second Claude pass that
+1. **CSync checks.** Fast local checks for problems that fail a CSync run: names and IDs
+   copied from a real system, "clone"/"replica" wording, restricted words, absolute URLs,
+   `alert()`, missing keyboard-shortcut entries, migration heads, an app import on a
+   throwaway database, state schema and `app.config`. Claude is used only to confirm
+   wording hits in context. Confirmed issues are fixed, committed and checked again.
+2. **Code review.** Scanners run, then a Claude review, then a second Claude pass that
    verifies each finding. Confirmed issues are fixed. The repo's own lint/type check must
    pass before the fixes are committed.
-2. **Push.** If nothing needed fixing, your push goes through. If fixes were committed,
+3. **Push.** If nothing needed fixing, your push goes through. If fixes were committed,
    pushguard stops the push so you can check them, and you run `git push` again. That
    second push is not reviewed again.
+
+CSync checks that need a particular layout (alembic migrations, `keyboards.json`, a
+Dockerfile) skip themselves in repos without it, so the same install works everywhere.
 
 Every push ends with a table:
 
@@ -47,6 +55,7 @@ Open a new terminal and restart VS Code. Every `git push` in every repo is now r
 | `pushguard` | Reviews unpushed commits now, without pushing |
 | `pushguard --full` | Reviews the whole branch against the default branch |
 | `pushguard --fix` | Reviews and fixes without asking |
+| `pushguard --csync` | Only the CSync checks: ~2 s, no Claude calls, no cost |
 | `pushguard off` / `on` | Turns pushguard off or back on |
 | `pushguard status` | Shows whether it is on, plus the main settings |
 | `pushguard report` | Opens this branch's newest report |
@@ -103,14 +112,18 @@ gitignored), so `git pull` never conflicts with them.
 | `fix.after_fix` | `commit` | `stop`: leave fixes uncommitted for you to check |
 | `fix.post_fix_command` | `auto` | The check fixes must pass; `auto` detects it (see above) |
 | `fix.commit_without_check` | `false` | `true` commits fixes even when the repo has no check |
-| `fix.protected_paths` | `.github/*`, `CODEOWNERS` | Never auto-fixed, only reported |
+| `fix.protected_paths` / `csync.protected_paths` | `scripts/*`, `docker/start.sh`, `.github/*`, `CODEOWNERS` | Never auto-fixed, only reported |
+| `csync.repos` | `["*"]` | Repos that get the CSync checks |
+| `csync.block` | `false` | Structural CSync failures always ask "Push anyway?"; `true` makes confirmed wording hits ask too |
+| `csync.import_check` / `main_status` | `true` | App import on a throwaway database (needs `uv`); main's CSync result (needs `gh`) |
+| `csync.extra_patterns` / `extra_known_strings` | `[]` | Your project's own patterns and strings that failed real CSync runs |
 | `default_branch` | `auto` | What a branch is compared with |
 | `review_passes` | `2` | Focused passes for a normal push |
 | `review.single_pass_under_lines` | `200` | Smaller pushes get one pass |
 | `review.max_files_per_pass` / `max_passes` | `30` / `4` | Big pushes are split into groups of files by kind |
 | `review.repo_docs` | `AGENTS.md`, `CLAUDE.md` | Repo rule files given to the review |
 | `review.areas.<area>.rules_files` | `[]` | Extra question lists of your own for frontend, backend or docs files |
-| `extra_rules_files` | `[]` | Extra rule files given to every review |
+| `extra_rules_files` | `rules/csync_checks.md` | Extra rule files given to the review |
 | `block_on` | `["critical"]` | Severities that ask "Push anyway?" when they could not be fixed |
 | `block_on_secrets` | `true` | A gitleaks hit asks "Push anyway?" (secrets are never auto-fixed) |
 | `fail_open` | `true` | If pushguard itself errors, the push still goes ahead |
@@ -132,7 +145,8 @@ Claude subscription it counts against your plan's usage instead.
 | Whole PR, 550 to 2,500 lines | $3.50 to $8.60 | 3 to 5.5 min |
 | Same commits pushed again | $0 | instant |
 
-Fixing adds one more Claude call when something needs fixing. Most of the cost is Claude
+Fixing adds one more Claude call when something needs fixing. The CSync checks cost nothing
+unless a wording hit needs Claude to read it. Most of the cost is Claude
 reading files to confirm bugs, so small, frequent pushes are cheapest.
 
 Accuracy was measured against CodeRabbit's first-round comments on 6 PRs that were not
@@ -142,3 +156,7 @@ used for tuning:
 
 It is a strong fallback when CodeRabbit is rate limited, not a replacement. It has not been
 measured on other projects.
+
+CSync checks, replayed on 12 commits: 1 of the 4 real CSync failures flagged, and false
+alarms on 5 of the 8 commits that passed (all from wording patterns). That is why wording
+hits only warn by default, while structural failures always stop the push.

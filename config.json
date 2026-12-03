@@ -6,7 +6,9 @@
   "rules_files": [
     ".coderabbit.yaml"
   ],
-  "extra_rules_files": [],
+  "extra_rules_files": [
+    "rules/csync_checks.md"
+  ],
   "exclude": [],
   "max_diff_chars": 120000,
   "claude": {
@@ -22,10 +24,7 @@
     "post_fix_command": "auto",
     "after_fix": "commit",
     "commit_without_check": false,
-    "protected_paths": [
-      ".github/*",
-      "CODEOWNERS"
-    ]
+    "protected_paths": []
   },
   "scanners": {
     "gitleaks": true,
@@ -104,5 +103,24 @@
         "rules_files": []
       }
     }
+  },
+  "block_on_csync": false,
+  "csync": {
+    "repos": [
+      "*"
+    ],
+    "enabled": true,
+    "block": false,
+    "main_status": true,
+    "import_check": true,
+    "max_candidates": 40,
+    "protected_paths": [
+      "scripts/*",
+      "docker/start.sh",
+      ".github/*",
+      "CODEOWNERS"
+    ],
+    "extra_patterns": [],
+    "extra_known_strings": []
   }
 }
