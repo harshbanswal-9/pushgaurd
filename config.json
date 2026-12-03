@@ -65,11 +65,24 @@
     "max_files_per_pass": 30,
     "max_passes": 4,
     "parallel": 4,
+    "single_pass_under_lines": 200,
     "repo_docs": [
       "AGENTS.md",
       "CLAUDE.md"
     ],
     "repo_docs_max_chars": 50000,
+    "repo_docs_drop_sections": [
+      "Commands",
+      "Git Workflow",
+      "Validation",
+      "Definition of Done",
+      "Reuse-First",
+      "Getting Started",
+      "Install",
+      "Setup",
+      "Contributing",
+      "Troubleshooting"
+    ],
     "areas": {
       "frontend": {
         "globs": [

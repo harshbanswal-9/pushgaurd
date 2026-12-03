@@ -31,7 +31,7 @@ CONFIG_PATH = HOME_DIR / "config.json"
 STATE_DIR = Path(os.environ.get("PUSHGUARD_STATE_DIR") or os.environ.get("AI_REVIEWER_STATE_DIR") or HOME_DIR / ".state")
 REPORT_DIR = Path(os.environ.get("PUSHGUARD_REPORT_DIR") or os.environ.get("AI_REVIEWER_REPORT_DIR") or HOME_DIR / "reports")
 ZERO = "0" * 40
-PROMPT_VERSION = "5"
+PROMPT_VERSION = "6"
 SEVERITIES = ["critical", "major", "minor"]
 CATEGORIES = ["bug", "security", "csync", "repo-rule", "performance", "other"]
 
@@ -764,13 +764,24 @@ def repo_enabled(repo, cfg):
     return "*" in names or repo_name(repo) in names
 
 
-def rules_text(repo, cfg):
+def doc_sections(text, drop):
+    """Keep a Markdown file's "## " sections whose heading matches none of the drop words."""
+    if not drop:
+        return text
+    parts = re.split(r"(?m)^(?=## )", text)
+    keep = [x for i, x in enumerate(parts)
+            if i == 0 or not any(w.lower() in x.split("\n", 1)[0].lower() for w in drop)]
+    return "".join(keep)
+
+
+def rules_text(repo, cfg, csync=True):
+    """Rules for Claude. csync=False leaves out the CSync checklist (Phase 1 already ran those checks)."""
     rules = []
     for name in cfg.get("rules_files", []):
         p = repo / name
         if p.exists():
             rules.append(f"<file name=\"{name}\">\n{p.read_text()}\n</file>")
-    for name in (cfg.get("extra_rules_files", []) if csync_on(repo, cfg) else []):
+    for name in (cfg.get("extra_rules_files", []) if csync and csync_on(repo, cfg) else []):
         p = Path(name) if Path(name).is_absolute() else HOME_DIR / name
         if p.exists():
             text = p.read_text().split("<workflow>")[0]  # checks only, not the manual steps
@@ -780,7 +791,8 @@ def rules_text(repo, cfg):
     for name in cfg.get("review", {}).get("repo_docs", ["AGENTS.md", "CLAUDE.md"]):
         p = repo / name
         if p.exists() and budget > 0:
-            text = p.read_text(errors="replace")[:budget]
+            text = doc_sections(p.read_text(errors="replace"),
+                                cfg.get("review", {}).get("repo_docs_drop_sections", []))[:budget]
             budget -= len(text)
             rules.append(f"<file name=\"{name}\">\nThe repository's own conventions: a change that breaks one "
                          f"is a defect.\n{text}\n</file>")
@@ -979,13 +991,17 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
     scanner, scanner_status = run_scanners(repo, base, head, files, cfg) if files else ([], {})
     commits = git(repo, "log", "--no-merges", "--format=%h %s", f"{base}..{head}") or "(merge only)"
     ctx = {"cfg": cfg, "mode": mode, "base": base, "head": head, "branch": branch, "commits": commits,
-           "rules": rules_text(repo, cfg), "scanner": scanner + candidates + certain,
+           "rules": rules_text(repo, cfg, csync=run_csync), "scanner": scanner + candidates + certain,
            "previous": state.get("open_findings", [])}
 
     review, cost = {"findings": [], "resolved_previous": [], "summary": "Only CSync checks ran (no reviewable code)."}, 0.0
     if files:
         jobs = []
         groups = plan_passes(files, cfg)
+        stat = git(repo, "diff", "--numstat", base, head, "--", *files)
+        changed_lines = sum(int(a) + int(b) for a, b, *_ in (ln.split("\t") for ln in stat.splitlines())
+                            if a.isdigit() and b.isdigit())
+        small = changed_lines < int(cfg.get("review", {}).get("single_pass_under_lines", 200))
         max_chars = cfg.get("max_diff_chars", 120000)
         for group in groups:
             areas = sorted({file_area(f, cfg) for f in group})
@@ -996,7 +1012,7 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
                     "when you need to check a contract, but report only defects in the files of this diff:\n"
                     + "\n".join(others[:200]))
             prompt = review_prompt(repo, dict(ctx, diff=diff, omitted=omitted)) + note
-            if len(groups) == 1 and cfg.get("review_passes", 2) >= 2:
+            if len(groups) == 1 and cfg.get("review_passes", 2) >= 2 and not small:
                 focuses = list(REVIEW_CHECKLIST.values())
                 focuses[-1] += "\n\n" + extra
             else:

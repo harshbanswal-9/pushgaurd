@@ -124,6 +124,8 @@ gitignored), so `git pull` never conflicts with them. Keep project checklists in
 | `review.max_files_per_pass` | `30` | Bigger pushes are split into groups of files by kind (frontend, backend, docs), one pass each |
 | `review.max_passes` / `parallel` | `4` / `4` | Most passes per push, and how many run at once |
 | `review.repo_docs` | `AGENTS.md`, `CLAUDE.md` | Repo convention files given to the review (up to `repo_docs_max_chars`) |
+| `review.repo_docs_drop_sections` | Commands, Git Workflow, Validation, … | `## ` sections of those files left out (workflow, not code rules) |
+| `review.single_pass_under_lines` | `200` | Pushes smaller than this get one review pass instead of `review_passes` |
 | `review.areas.<area>.globs` | by file extension | Which files count as frontend, backend or docs |
 | `review.areas.<area>.rules_files` | `[]` | Your project's own defect patterns for that kind of file (put them in `rules/local/`) |
 | `verify` | `true` | Run the verify pass |
@@ -182,11 +184,27 @@ Projects can add defect patterns learned from their own review history
 |---|---|---|---|---|---|
 | Before (round 1 version) | 23 of 58 (40%) | 8 of 17 (47%) | 15 of 41 (37%) | $4.17 | 5.0 min |
 | Up to 8 groups per push | 23 of 58 (40%) | 10 of 17 (59%) | 13 of 41 (32%) | $8.51 | 5.8 min |
-| **Now: up to 4 groups** | **27 of 58 (47%)** | **10 of 17 (59%)** | **17 of 41 (41%)** | $5.77 | 4.6 min |
+| Up to 4 groups | 27 of 58 (47%) | 10 of 17 (59%) | 17 of 41 (41%) | $5.77 | 4.6 min |
+| **Now: up to 4 groups, trimmed prompt** | **25 of 58 (43%)** | **10 of 17 (59%)** | **15 of 41 (37%)** | $5.50 | 4.3 min |
 
 Most of the cost is the review passes themselves. Each one makes about 22 tool calls
 (reading and searching files), and every call re-reads the whole conversation so far, so
-more passes cost almost proportionally more.
+more passes cost almost proportionally more. Trimming the prompt (CSync checklist out of the
+review, workflow sections of AGENTS.md out, learned patterns one line each) saved only 5%:
+the reviewer made more tool calls to read what it no longer had.
+
+**Cost of a normal push** (full pipeline: CSync checks, review, verify; list price):
+
+| Push | Cost | Time |
+|---|---|---|
+| 1 file, 26 lines | $0.64 | ~1 min |
+| 4 files, 97 lines | $0.80 | ~1.5 min |
+| 15 files, 186 lines | $3.95 | ~4 min |
+| Whole PR, 37 to 123 files | $3.50 to $8.60 | 4 to 5.5 min |
+| Same commits pushed again | $0 | instant |
+
+Fixing adds one more Claude call when something needs fixing. The CSync checks cost nothing
+unless a pattern hit needs Claude to read it.
 
 **In short:** pushguard finds about half of the Majors CodeRabbit raises in its first
 round. That makes it a good fallback when CodeRabbit is rate limited, but not a
