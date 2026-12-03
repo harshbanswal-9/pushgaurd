@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""pushguard: CSync checks, security scanners and a headless Claude Code review on every push.
+"""pushguard: security scanners and a headless Claude Code review on every push.
 
-Stages: CSync pre-push checks -> scanners -> review -> verify each finding
-        -> (optional) fix -> report table -> gate.
+Stages: scanners -> review -> verify each finding -> fix and commit -> report table -> gate.
 
 Usage:
   pushguard.py hook <remote> <url>        called by the pre-push hook; refs on stdin
-  pushguard.py [review] [--base REF] [--full] [--fix] [--csync]
+  pushguard.py [review] [--base REF] [--full] [--fix]
                                           manual review of HEAD; nothing is pushed
 
 Stdlib only, Python 3.9+. Uses your Claude Code login (no API key).
@@ -31,9 +30,9 @@ CONFIG_PATH = HOME_DIR / "config.json"
 STATE_DIR = Path(os.environ.get("PUSHGUARD_STATE_DIR") or os.environ.get("AI_REVIEWER_STATE_DIR") or HOME_DIR / ".state")
 REPORT_DIR = Path(os.environ.get("PUSHGUARD_REPORT_DIR") or os.environ.get("AI_REVIEWER_REPORT_DIR") or HOME_DIR / "reports")
 ZERO = "0" * 40
-PROMPT_VERSION = "6"
+PROMPT_VERSION = "7"
 SEVERITIES = ["critical", "major", "minor"]
-CATEGORIES = ["bug", "security", "csync", "repo-rule", "performance", "other"]
+CATEGORIES = ["bug", "security", "repo-rule", "performance", "other"]
 
 for extra in (str(Path.home() / ".local/bin"), "/opt/homebrew/bin"):
     if extra not in os.environ.get("PATH", "").split(":"):
@@ -228,298 +227,52 @@ def run_scanners(repo, base, head, files, cfg):
     return findings, status
 
 
-# ----------------------------------------------------------------- CSync pre-push checks
-# The checks from rules/csync_checks.md (the CSync pre-push prompt), run before the AI
-# review. Pattern hits are candidates: the verify pass reads each one in context.
-# Structural checks (migration heads, imports, state schema, app.config) are certain.
-
-CSYNC_SWEEP = [
-    ("eval_awareness", re.compile(
-        r"\b(clon(e|ed|es|ing)|replica|recreat\w*|reproduc\w*|mimic\w*|imitat\w*|copy of|mock(s|ed)?|stub(s|bed)?"
-        r"|fake|dummy|captured?|recording|screenshots?|playwright|scrap(e|ed|ing)|sandbox|real (product|app)"
-        r"|rl env|training (env|tenant))\b", re.I)),
-    ("hardcoded_names", re.compile(r"[\"'][A-Z][a-z]+(-[A-Z][a-z]+)?, [A-Z][a-z]+")),
-    ("hardcoded_names", re.compile(
-        r"\b[a-z]_[0-9a-f]{10,}\b|\[src:|\[[0-9]{3,}\]"
-        r"|\b[A-Z][a-z]+[0-9]{2,}[A-Z][a-z]+\b|@[a-z0-9-]+\.(com|net|org)\b")),
-    ("restricted_terms", re.compile(r"\b(openai|xai)\b", re.I)),
-    ("external_network_api_calls", re.compile(r"https?://")),
-    ("browser_dialogs_debugger", re.compile(r"(?<![\w.])(alert|confirm|prompt)\(|window\.(alert|confirm|prompt)\(|\bdebugger\b")),
-    ("external_network_insecure_context_apis", re.compile(r"crypto\.randomUUID|crypto\.subtle|navigator\.clipboard")),
-]
-# Test-framework code, not product text.
-CSYNC_IGNORE = re.compile(r"unittest\.mock|\bmock\.patch|MagicMock|AsyncMock|\bvi\.(mock|fn|spyOn)|\bjest\.(mock|fn)|monkeypatch|pytest\.fixture")
-# Strings that failed real CSync runs on this repo; swept over the whole repo.
-CSYNC_KNOWN_DEFAULT = [r"RL clone", r"\bclone of\b", r"\(captured\)", r"captured from the (real|sandbox)",
-                       r"playwright-images", r"\[src:", r"\b(openai|xai)\b"]
-
-
-def known_re(cfg):
-    """Strings that failed real CSync runs; extend per project with csync.extra_known_strings."""
-    pats = CSYNC_KNOWN_DEFAULT + cfg.get("csync", {}).get("extra_known_strings", [])
-    return re.compile("|".join(f"(?:{p})" for p in pats), re.I)
-
-
-def sweep_rules(cfg):
-    """Built-in sweep plus project patterns: csync.extra_patterns = [{"check": ..., "regex": ...}]."""
-    extra = [(p.get("check", "hardcoded_names"), re.compile(p["regex"], 0 if p.get("case", True) else re.I))
-             for p in cfg.get("csync", {}).get("extra_patterns", [])]
-    return CSYNC_SWEEP + extra
-KEY_HANDLING = re.compile(r"\b(e|ev|event|evt)\.(key|code)\b|\b(altKey|metaKey|ctrlKey)\b|useHotkeys|addEventListener\(\s*['\"]keydown")
-CSYNC_FIX_HINT = {
-    "eval_awareness": "Say what the code does; never say where it came from (sandbox, captured, clone).",
-    "hardcoded_names": "Derive the value from seed or fixture data; describe behaviour without names, IDs or counts.",
-    "restricted_terms": "Remove the word. If it is an org scaffold line, do not edit it: report it.",
-    "external_network_api_calls": "Use a relative /api path, inert text, or move it to backend/scripts/seeds/.",
-    "browser_dialogs_debugger": "Use the app's own dialog component; remove debugger.",
-    "external_network_insecure_context_apis": "Use a non-secure-context fallback such as an id helper in frontend/lib.",
-}
-
-
-def csync_files(repo, base, head, default_branch):
-    changed = git(repo, "diff", "--name-only", "--diff-filter=ACMR", base, head).splitlines()
-    own = set(git(repo, "diff", "--name-only", git(repo, "merge-base", head, default_branch), head).splitlines())
-    return [f for f in changed if f in own and not re.search(r"(^|/)(pnpm-lock\.yaml|[^/]*\.lock)$", f)]
-
-
-def added_lines(repo, base, head, files):
-    """{file: [(new line number, text)]} for lines the range adds."""
-    out, cur, ln = {}, None, 0
-    if not files:
-        return out
-    diff = run(["git", "diff", "-U0", "--no-color", "--no-ext-diff", base, head, "--", *files], cwd=repo).stdout
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            cur = line[6:] if line.startswith("+++ b/") else None
-        elif line.startswith("@@"):
-            ln = int(re.search(r"\+(\d+)", line).group(1))
-        elif cur and line.startswith("+"):
-            out.setdefault(cur, []).append((ln, line[1:]))
-            ln += 1
-    return out
-
+# ----------------------------------------------------------------- repo detection
 
 def protected(path, cfg):
-    return any(fnmatch.fnmatch(path, g) for g in cfg.get("csync", {}).get("protected_paths", []))
+    return any(fnmatch.fnmatch(path, g) for g in cfg.get("fix", {}).get("protected_paths", []))
 
 
-def csync_item(check, file, line, title, explanation, suggestion, certain=False, no_autofix=None, severity="critical"):
-    return {"source": "csync-check", "check": check, "severity": severity, "category": "csync",
-            "file": file, "line": line, "title": f"CSync {check}: {title}", "explanation": explanation,
-            "suggestion": suggestion, "certain": certain, "no_autofix": no_autofix}
+def detect_default_branch(repo, cfg):
+    """config default_branch, unless it is "auto" or missing: then origin/HEAD, origin/main, origin/master."""
+    want = cfg.get("default_branch", "auto")
+    if want and want != "auto" and git(repo, "rev-parse", "--verify", "-q", want, check=False):
+        return want
+    ref = git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", check=False)
+    if ref:
+        return ref.replace("refs/remotes/", "")
+    for cand in ("origin/main", "origin/master", "main", "master"):
+        if git(repo, "rev-parse", "--verify", "-q", cand, check=False):
+            return cand
+    return "HEAD"
 
 
-def sweep_added(added, cfg):
-    hits = []
-    for f, lines in added.items():
-        if f.startswith("docs/") or (f.endswith(".md") and not f.endswith("README.md")):
-            continue  # main passes CSync with this wording in docs; served READMEs stay in scope
-        frontend = f.startswith("frontend/") or f.endswith((".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"))
-        seed = f.startswith("backend/scripts/seeds/") or "/seeds/" in f
-        for ln, text in lines:
-            if CSYNC_IGNORE.search(text):
-                continue
-            for check, rx in sweep_rules(cfg):
-                m = rx.search(text)
-                if not m:
-                    continue
-                if check in ("browser_dialogs_debugger", "external_network_insecure_context_apis") and not frontend:
-                    continue
-                if check == "external_network_api_calls" and seed:
-                    continue  # seed data only raises a non-blocking warning
-                snippet = text.strip()[:160]
-                no_fix = "protected path: report it, do not edit" if protected(f, cfg) else None
-                hits.append(csync_item(check, f, ln, f"\"{m.group(0)}\" in added line",
-                                       f"Added line: {snippet}", CSYNC_FIX_HINT[check], no_autofix=no_fix))
-                break  # one candidate per line
-    return hits
-
-
-def check_keyboard(repo, added, files):
-    if "keyboards.json" in files or not (repo / "keyboards.json").exists():
-        return []  # repos without a keyboards.json have no shortcut check
-    out = []
-    for f, lines in added.items():
-        if not (f.startswith("frontend/") or f.endswith((".js", ".jsx", ".ts", ".tsx"))):
-            continue
-        for ln, text in lines:
-            if KEY_HANDLING.search(text):
-                out.append(csync_item("keyboard_shortcuts", f, ln, "new key handling without a keyboards.json change",
-                                      f"Added line: {text.strip()[:160]}",
-                                      "Add the binding to keyboards.json in the same commit, or confirm it is an "
-                                      "incidental key (Esc, arrow focus) that needs no entry."))
-                break
-    return out
-
-
-def alembic_heads(repo, head):
-    names = git(repo, "ls-tree", "--name-only", head, "backend/alembic/versions/").splitlines()
-    revs, downs = {}, set()
-    for n in names:
-        if not n.endswith(".py"):
-            continue
-        text = git(repo, "show", f"{head}:{n}")
-        r = re.search(r"^revision(?:\s*:\s*\w+)?\s*=\s*['\"]([^'\"]+)", text, re.M)
-        d = re.search(r"^down_revision(?:\s*:[^=]+)?\s*=\s*(.+)$", text, re.M)
-        if r:
-            revs[r.group(1)] = n
-        if d:
-            downs |= set(re.findall(r"['\"]([^'\"]+)['\"]", d.group(1)))
-    return {k: v for k, v in revs.items() if k not in downs}
-
-
-def check_state_schema(repo, head, added):
-    schema = git(repo, "show", f"{head}:backend/data/state_schema.json", check=False)
-    if not schema:
-        return []
-    out = []
-    for f, lines in added.items():
-        if not f.startswith("backend/alembic/versions/"):
-            continue
-        text = "\n".join(t for _, t in lines).split("def downgrade")[0]  # downgrade drops are normal
-        for verb, name in re.findall(r"op\.(create_table|drop_table)\(\s*['\"](\w+)['\"]", text):
-            present = f"\"{name}\"" in schema
-            if (verb == "create_table" and not present) or (verb == "drop_table" and present):
-                line = next((ln for ln, t in lines if name in t), lines[0][0])
-                out.append(csync_item("state_restore", f, line, f"state_schema.json is stale for table {name}",
-                                      f"The migration runs {verb}('{name}') but backend/data/state_schema.json "
-                                      f"{'does not list' if verb == 'create_table' else 'still lists'} it: CSync fails "
-                                      "with unexpected/missing tables.",
-                                      "cd backend && uv run python scripts/sync_state_and_triggers.py, then commit "
-                                      "data/state_schema.json.", certain=True,
-                                      no_autofix="run the sync script, never edit state_schema.json by hand"))
-    return out
-
-
-def check_docker(repo, head, files):
-    if not any(re.match(r"(\.dockerignore|Dockerfile[^/]*|docker/)", f) for f in files):
-        return []
-    out = []
-    ignore = git(repo, "show", f"{head}:.dockerignore", check=False)
-    if not re.search(r"^/?app\.config\s*$", ignore, re.M):
-        out.append(csync_item("app_config_baked", ".dockerignore", 1, "app.config is not in .dockerignore",
-                              "app.config carries auth keys and must not be copied into the image.",
-                              "Keep app.config in .dockerignore.", certain=True))
-    for f in files:
-        if re.match(r"Dockerfile[^/]*$", f.split("/")[-1]):
-            for i, line in enumerate(git(repo, "show", f"{head}:{f}", check=False).splitlines(), 1):
-                if re.match(r"\s*(COPY|ADD)\b.*app\.config", line):
-                    out.append(csync_item("app_config_baked", f, i, "Dockerfile copies app.config",
-                                          line.strip(), "Remove the COPY of app.config.", certain=True))
-    return out
-
-
-def check_startup(repo, head, files, cfg):
-    """Migration heads + the app and changed migrations import cleanly (health_check)."""
-    out, notes = [], []
-    if not any(f.startswith("backend/") for f in files) or not (repo / "backend").is_dir():
-        return out, notes
-    if any(f.startswith("backend/alembic/versions/") for f in files) and (repo / "backend/alembic/versions").is_dir():
-        heads = alembic_heads(repo, head)
-        if len(heads) > 1:
-            out.append(csync_item("health_check", sorted(heads.values())[-1], 1,
-                                  f"{len(heads)} alembic heads ({', '.join(sorted(heads))})",
-                                  "More than one migration head: start.sh fails before the app comes up, and "
-                                  "6 more checks fail with Connection refused.",
-                                  "Rebase the newest migration's down_revision onto main's head, or add a merge "
-                                  "migration.", certain=True, no_autofix="needs a decision on migration order"))
-        notes.append(f"migration heads {len(heads)}")
-    if not cfg.get("csync", {}).get("import_check", True):
-        return out, notes
-    py = [f for f in files if f.startswith("backend/") and f.endswith(".py")]
-    if not py or not (repo / "backend/pyproject.toml").exists() or not (repo / "backend/app/main.py").exists():
-        return out, notes  # the import check needs a uv project with app/main.py
-    if not shutil.which("uv"):
-        notes.append("import check skipped (uv not installed)")
-        return out, notes
-    if git(repo, "rev-parse", "HEAD") != head or git(repo, "status", "--porcelain", "--untracked-files=no", "--", "backend"):
-        notes.append("import check skipped (backend has uncommitted changes)")
-        return out, notes
-    migs = [f[len("backend/"):] for f in py if f.startswith("backend/alembic/versions/")]
-    code = ("import sys, runpy\nimport app.main\n"
-            "for p in sys.argv[1:]:\n    runpy.run_path(p, run_name='migration_check')\n")
-    # Importing the app runs the migrations, so point it at a throwaway database:
-    # your backend/data/data.db is never touched. A fresh database also proves that
-    # every migration runs from empty, as start.sh does.
-    with tempfile.TemporaryDirectory() as tmp:
+def detect_check_command(repo, cfg, changed):
+    """The command that must pass before fixes are committed. fix.post_fix_command "auto" picks the
+    repo's own check: scripts/verify.sh, else package.json lint/typecheck scripts, else ruff on changed
+    Python files. Returns None when the repo has none."""
+    cmd = cfg.get("fix", {}).get("post_fix_command", "auto")
+    if cmd and cmd != "auto":
+        first = cmd.split()[0]
+        return None if first.startswith("./") and not (repo / first).exists() else cmd
+    verify = repo / "scripts" / "verify.sh"
+    if verify.exists():
+        return "./scripts/verify.sh --changed" if "--changed" in verify.read_text(errors="replace") else "./scripts/verify.sh"
+    pkg = repo / "package.json"
+    if pkg.exists():
         try:
-            p = run(["uv", "run", "--quiet", "python", "-c", code, *migs], cwd=repo / "backend", check=False,
-                    timeout=300, env={"RL_ENV_DATABASE_PATH": str(Path(tmp) / "csync_check.db")})
-        except subprocess.TimeoutExpired:
-            notes.append("import check timed out")
-            return out, notes
-    if p.returncode != 0:
-        tail = [x for x in (p.stderr or p.stdout).strip().splitlines() if x.strip()]
-        where = next((m for m in (re.search(r'File "([^"]+)", line (\d+)', x) for x in reversed(tail)) if m), None)
-        file, line = "backend/app/main.py", 1
-        if where and "/backend/" in where.group(1):
-            file, line = "backend/" + where.group(1).split("/backend/", 1)[1], int(where.group(2))
-        out.append(csync_item("health_check", file, line, "the app or a migration fails to import",
-                              (tail[-1] if tail else "import failed")[:300],
-                              "Fix the import error; start.sh would exit before the app comes up.", certain=True))
-        notes.append("import check FAILED")
-    else:
-        notes.append(f"app imports and migrates a fresh database OK (+{len(migs)} changed migration(s))")
-    return out, notes
-
-
-def inherited_known(repo, head, branch_added, cfg):
-    """Known failing strings anywhere in the repo that this branch did not add."""
-    p = run(["git", "grep", "-nIP", "-i", known_re(cfg).pattern, head, "--", ".", ":!pnpm-lock.yaml", ":!*.lock",
-             ":!docs/**", ":!*.md"], cwd=repo, check=False)
-    hits = []
-    for line in p.stdout.splitlines():
-        parts = line.split(":", 3)
-        if len(parts) < 4 or not parts[2].isdigit():
-            continue
-        f, ln, text = parts[1], int(parts[2]), parts[3]
-        if ln not in branch_added.get(f, set()):
-            hits.append(f"{f}:{ln} {text.strip()[:120]}")
-    return hits
-
-
-def main_csync_status(repo, cfg):
-    if not cfg.get("csync", {}).get("main_status", True):
-        return "not checked"
-    if not shutil.which("gh"):
-        return "not checked (gh not installed)"
-    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(\.git)?$", git(repo, "remote", "get-url", "origin", check=False))
-    if not m:
-        return "not checked (no GitHub remote)"
-    ref = cfg.get("default_branch", "origin/main").split("/", 1)[-1]
-    try:
-        p = run(["gh", "api", f"repos/{m.group(1)}/commits/{ref}/check-runs", "-q",
-                 '.check_runs[]|select(.name|test("CSync"))|.status+"|"+(.conclusion//"")+"|"+(.output.title//"")'],
-                check=False, timeout=20)
-    except subprocess.TimeoutExpired:
-        return "not checked (GitHub timed out)"
-    first = (p.stdout.strip().splitlines() or [""])[0]
-    if p.returncode != 0 or not first:
-        return "not checked (no CSync run found)"
-    status, conclusion, title = (first.split("|", 2) + ["", ""])[:3]
-    if status != "completed":
-        return f"running on main ({title or status})"
-    return f"{'passed' if conclusion == 'success' else 'FAILED'} on main ({title})"
-
-
-def stage_csync(repo, cfg, base, head, default_branch):
-    """CSync pre-push checks. Returns (candidates for verify, certain failures, info)."""
-    files = csync_files(repo, base, head, default_branch)
-    added = added_lines(repo, base, head, files)
-    candidates = sweep_added(added, cfg) + check_keyboard(repo, added, files)
-    limit = cfg.get("csync", {}).get("max_candidates", 40)
-    dropped = max(0, len(candidates) - limit)
-    candidates = candidates[:limit]
-    certain = check_state_schema(repo, head, added) + check_docker(repo, head, files)
-    startup, notes = check_startup(repo, head, files, cfg)
-    certain += startup
-    branch_base = git(repo, "merge-base", head, default_branch)
-    branch_added = {f: {ln for ln, _ in v} for f, v in
-                    added_lines(repo, branch_base, head, csync_files(repo, branch_base, head, default_branch)).items()}
-    inherited = inherited_known(repo, head, branch_added, cfg)
-    if dropped:
-        notes.append(f"{dropped} more pattern hit(s) not listed (limit {limit})")
-    return candidates, certain, {"files": len(files), "notes": notes, "inherited": inherited}
+            scripts = json.loads(pkg.read_text()).get("scripts", {})
+        except (OSError, json.JSONDecodeError):
+            scripts = {}
+        runner = ("pnpm" if (repo / "pnpm-lock.yaml").exists() else "yarn" if (repo / "yarn.lock").exists()
+                  else "bun run" if (repo / "bun.lockb").exists() else "npm run -s")
+        names = [n for n in ("lint", "typecheck", "type-check", "tsc") if n in scripts]
+        if names:
+            return " && ".join(f"{runner} {n}" for n in names)
+    py = [f for f in changed if f.endswith(".py")]
+    if py and shutil.which("ruff"):
+        return "ruff check " + " ".join(f"'{f}'" for f in py)
+    return None
 
 
 # ----------------------------------------------------------------- Claude
@@ -578,8 +331,7 @@ Use Read, Grep, Glob and read-only git commands to see how changed code is calle
 it calls before you claim a defect; drop anything you cannot support from the code. Do not
 report pure style, formatting or naming taste, or anything ruff, mypy, eslint or tsc enforce.
 
-Severity: critical = will break production, lose or corrupt data, leak secrets, or fail a
-blocking CSync check; major = wrong behaviour or wrong data on a normal path; minor = an edge
+Severity: critical = will break production, lose or corrupt data, or leak secrets; major = wrong behaviour or wrong data on a normal path; minor = an edge
 case, a misleading doc/comment/test, or a low-impact defect. For previous findings, list the
 ids this push fixes."""
 
@@ -753,12 +505,6 @@ FIX_SCHEMA = {
 }
 
 
-def csync_on(repo, cfg):
-    c = cfg.get("csync", {})
-    names = c.get("repos", ["*"])
-    return c.get("enabled", True) and ("*" in names or repo_name(repo) in names)
-
-
 def repo_enabled(repo, cfg):
     names = cfg.get("enabled_repos", [])
     return "*" in names or repo_name(repo) in names
@@ -774,19 +520,17 @@ def doc_sections(text, drop):
     return "".join(keep)
 
 
-def rules_text(repo, cfg, csync=True):
-    """Rules for Claude. csync=False leaves out the CSync checklist (Phase 1 already ran those checks)."""
+def rules_text(repo, cfg):
+    """Rules for Claude: the repo's own rule files and docs, plus any extra rule files in config."""
     rules = []
     for name in cfg.get("rules_files", []):
         p = repo / name
         if p.exists():
             rules.append(f"<file name=\"{name}\">\n{p.read_text()}\n</file>")
-    for name in (cfg.get("extra_rules_files", []) if csync and csync_on(repo, cfg) else []):
+    for name in cfg.get("extra_rules_files", []):
         p = Path(name) if Path(name).is_absolute() else HOME_DIR / name
         if p.exists():
-            text = p.read_text().split("<workflow>")[0]  # checks only, not the manual steps
-            rules.append(f"<file name=\"{p.name}\">\nApply these checks to the lines this push adds. "
-                         f"Report a likely CSync failure with category csync.\n{text}\n</file>")
+            rules.append(f"<file name=\"{p.name}\">\n{p.read_text()}\n</file>")
     budget = int(cfg.get("review", {}).get("repo_docs_max_chars", 50000))
     for name in cfg.get("review", {}).get("repo_docs", ["AGENTS.md", "CLAUDE.md"]):
         p = repo / name
@@ -797,11 +541,6 @@ def rules_text(repo, cfg, csync=True):
             rules.append(f"<file name=\"{name}\">\nThe repository's own conventions: a change that breaks one "
                          f"is a defect.\n{text}\n</file>")
     return "\n".join(rules) or "none"
-
-
-def csync_rules_text():
-    p = HOME_DIR / "rules" / "csync_checks.md"
-    return p.read_text().split("<workflow>")[0] if p.exists() else ""
 
 
 def numbered(items):
@@ -914,16 +653,10 @@ def write_report(name, branch, head, header, items, summary, meta):
 
 # ----------------------------------------------------------------- stages
 
-def verify_items(repo, cfg, items, base, head, csync=False):
+def verify_items(repo, cfg, items, base, head):
     """Second Claude pass: valid? need to fix? severity? Mutates items, returns the cost."""
-    csync_rules = ""
-    if csync:
-        csync_rules = ("\n\n<csync_checks>\nFor csync-check findings: valid only if CSync's checker would likely "
-                       "flag this text in context. Test-framework code, identifiers and real product behaviour are "
-                       "not valid. need_to_fix yes only for a likely blocking CSync failure.\n"
-                       f"{csync_rules_text()}\n</csync_checks>")
     verify, cost = claude(repo, VERIFY_SYSTEM,
-                          f"Range {base[:12]}..{head[:12]}\n\n<findings>\n{numbered(items)}\n</findings>{csync_rules}",
+                          f"Range {base[:12]}..{head[:12]}\n\n<findings>\n{numbered(items)}\n</findings>",
                           VERIFY_SCHEMA, cfg, effort=cfg.get("claude", {}).get("verify_effort", "medium"))
     verdicts = {v["index"]: v for v in verify["verdicts"]}
     for i, it in enumerate(items):
@@ -945,37 +678,16 @@ def finish_items(items):
     return items
 
 
-def csync_round(repo, cfg, base, head, branch, mode):
-    """Phase 1: CSync pre-push checks, with pattern hits confirmed by the verify pass."""
-    started = time.time()
-    default_branch = cfg.get("default_branch", "origin/main")
-    candidates, certain, info = stage_csync(repo, cfg, base, head, default_branch)
-    cost = 0.0
-    for f in candidates + certain:
-        f["id"] = finding_id(f)
-    for f in certain:
-        f["valid"], f["need_to_fix"], f["verify_reason"] = True, "yes", "certain: structural check, not a pattern"
-    if candidates and cfg.get("verify", True):
-        say(color(f"  checking {len(candidates)} CSync pattern hit(s) in context…", "2"))
-        cost = verify_items(repo, cfg, candidates, base, head, csync=True)
-    return {"name": repo_name(repo), "branch": branch, "base": base, "head": head, "mode": mode,
-            "files": csync_files(repo, base, head, default_branch), "items": finish_items(candidates + certain),
-            "summary": "", "scanner_status": {}, "csync": info, "cost": round(cost, 4),
-            "seconds": round(time.time() - started), "cached": False, "repo": str(repo), "phase": "CSync checks"}
-
-
-def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync=True):
+def stage_review(repo, cfg, base, head, mode, branch, use_cache=True):
     """Review + verify. Returns a result dict, or None when there is nothing to review."""
     name = repo_name(repo)
-    default_branch = cfg.get("default_branch", "origin/main")
-    files = reviewable_files(repo, base, head, default_branch, load_excludes(repo, cfg))
-    run_csync = with_csync and csync_on(repo, cfg)
-    if not files and not (run_csync and csync_files(repo, base, head, default_branch)):
+    files = reviewable_files(repo, base, head, cfg["default_branch"], load_excludes(repo, cfg))
+    if not files:
         say(color(f"pushguard: nothing reviewable in {base[:9]}..{head[:9]} ({mode}).", "2"))
         return None
     spath = state_path(name, branch)
     state = load_state(spath)
-    key = hashlib.sha256(f"{PROMPT_VERSION}|{run_csync}|{base}|{head}|{','.join(files)}".encode()).hexdigest()[:16]
+    key = hashlib.sha256(f"{PROMPT_VERSION}|{base}|{head}|{','.join(files)}".encode()).hexdigest()[:16]
     if use_cache and key in state.get("cache", {}):
         res = state["cache"][key]
         res["cached"] = True
@@ -983,18 +695,14 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
 
     started = time.time()
     say(color(f"pushguard [{mode}] {len(files)} file(s) {base[:9]}..{head[:9]}", "1"))
-    candidates, certain, csync_info = [], [], None
-    if run_csync:
-        say(color("  1/4 CSync pre-push checks…", "2"))
-        candidates, certain, csync_info = stage_csync(repo, cfg, base, head, default_branch)
-    say(color("  2/4 scanners…", "2"))
-    scanner, scanner_status = run_scanners(repo, base, head, files, cfg) if files else ([], {})
+    say(color("  1/3 scanners…", "2"))
+    scanner, scanner_status = run_scanners(repo, base, head, files, cfg)
     commits = git(repo, "log", "--no-merges", "--format=%h %s", f"{base}..{head}") or "(merge only)"
     ctx = {"cfg": cfg, "mode": mode, "base": base, "head": head, "branch": branch, "commits": commits,
-           "rules": rules_text(repo, cfg, csync=run_csync), "scanner": scanner + candidates + certain,
+           "rules": rules_text(repo, cfg), "scanner": scanner,
            "previous": state.get("open_findings", [])}
 
-    review, cost = {"findings": [], "resolved_previous": [], "summary": "Only CSync checks ran (no reviewable code)."}, 0.0
+    review, cost = {"findings": [], "resolved_previous": [], "summary": ""}, 0.0
     if files:
         jobs = []
         groups = plan_passes(files, cfg)
@@ -1018,7 +726,7 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
             else:
                 focuses = ["\n".join(REVIEW_CHECKLIST.values()) + "\n\n" + extra]
             jobs += [(f, prompt) for f in focuses]
-        say(color(f"  3/4 Claude review ({len(jobs)} pass(es) over {len(groups)} group(s) of files)…", "2"))
+        say(color(f"  2/3 Claude review ({len(jobs)} pass(es) over {len(groups)} group(s) of files)…", "2"))
         from concurrent.futures import ThreadPoolExecutor
         par = max(1, int(cfg.get("review", {}).get("parallel", 4)))
         with ThreadPoolExecutor(min(par, len(jobs))) as ex:
@@ -1042,21 +750,17 @@ def stage_review(repo, cfg, base, head, mode, branch, use_cache=True, with_csync
     for f in ctx["previous"]:
         if f["id"] not in resolved_prev:
             items.append(dict(f, source="earlier push"))
-    for f in scanner + candidates:
+    for f in scanner:
         f["id"] = finding_id(f)
         items.append(f)
-    for f in certain:
-        f["id"] = finding_id(f)
-        f["valid"], f["need_to_fix"], f["verify_reason"] = True, "yes", "certain: structural check, not a pattern"
 
     if items and cfg.get("verify", True):
-        say(color(f"  4/4 checking {len(items)} finding(s)…", "2"))
-        cost += verify_items(repo, cfg, items, base, head, csync=bool(candidates))
-    items = finish_items(items + certain)
+        say(color(f"  3/3 checking {len(items)} finding(s)…", "2"))
+        cost += verify_items(repo, cfg, items, base, head)
+    items = finish_items(items)
 
     res = {"name": name, "branch": branch, "base": base, "head": head, "mode": mode, "files": files,
            "items": items, "summary": review.get("summary", ""), "scanner_status": scanner_status,
-           "csync": csync_info,
            "resolved_prev": len(resolved_prev), "cost": round(cost, 4),
            "seconds": round(time.time() - started), "cached": False}
     state["open_findings"] = [{k: it[k] for k in ("id", "file", "line", "severity", "category", "title")}
@@ -1096,11 +800,9 @@ def stage_fix(repo, cfg, res):
         r = by_index.get(i)
         if r:
             it["resolved"] = ("Yes: " if r["resolved"] else "No: ") + r["what_was_done"]
-    check = cfg.get("fix", {}).get("post_fix_command")
-    first = (check or "").split()[0] if check else ""
-    if first.startswith("./") and not (repo / first).exists():
-        res["post_fix_check"] = f"skipped ({first} not in this repo)"
-        check = None
+    check = detect_check_command(repo, cfg, git(repo, "diff", "--name-only").splitlines())
+    if not check:
+        res["post_fix_check"] = "none (no lint/type check found in this repo)"
     if check and git(repo, "diff", "--name-only"):
         say(color(f"  running {check}…", "2"))
         p = run(["/bin/sh", "-c", check], cwd=repo, check=False, timeout=900)
@@ -1110,43 +812,11 @@ def stage_fix(repo, cfg, res):
     return cost
 
 
-def csync_summary(res, cfg):
-    """Lines for the CSync section; the main-status lookup is never cached."""
-    info = res.get("csync")
-    if not info:
-        return []
-    if "main" not in res:
-        res["main"] = main_csync_status(Path(res["repo"]), cfg) if res.get("repo") else "not checked"
-    open_ = [it for it in csync_blocking(res, cfg) if not str(it["resolved"]).startswith("Yes")]
-    warn = [it for it in res["items"] if it["source"] == "csync-check" and it["valid"] and it["need_to_fix"] == "yes"
-            and it not in open_ and not str(it["resolved"]).startswith("Yes")]
-    verdict = (f"WILL FAIL CSync ({len(open_)} blocking)" if open_ else
-               f"risky text, check before pushing ({len(warn)} warning(s))" if warn else "no CSync findings")
-    lines = [f"CSync pre-push: {verdict} · main's CSync: {res['main']}",
-             f"  checked {info['files']} file(s): pattern sweep, keyboard shortcuts, state schema, Docker"
-             + (", " + ", ".join(info["notes"]) if info["notes"] else "")]
-    if info["inherited"]:
-        kinds = {}
-        for h in info["inherited"]:
-            m = known_re(cfg).search(h.split(" ", 1)[1] if " " in h else h)
-            k = re.sub(r"[0-9a-f]{6,}|[0-9]+", "…", m.group(0)) if m else "other"
-            kinds[k] = kinds.get(k, 0) + 1
-        top = ", ".join(f"{k} ×{v}" for k, v in sorted(kinds.items(), key=lambda x: -x[1])[:5])
-        lines.append(f"  Already in the repo, not added by this branch: {len(info['inherited'])} known-risk "
-                     f"string(s) ({top}). Warning only; full list in the report.")
-    lines.append("  Not checked here: Docker build, pnpm reset, state snapshot size; CSync's name check is an LLM "
-                 "and can differ run to run.")
-    return lines
-
-
 def show(res, fixed=False, cfg=None):
     items = res["items"]
     header = (f"Mode: {res['mode']} · Range: `{res['base'][:12]}..{res['head'][:12]}` · Files: {len(res['files'])} · "
               f"Scanners: " + (", ".join(f"{k} {v}" for k, v in res["scanner_status"].items()) or "none"))
     say(color(f"━━ {res.get('phase', 'Code review')} · {res['branch']} · {res['mode']}", "1"))
-    csync_lines = csync_summary(res, cfg or {})
-    for i, line in enumerate(csync_lines):
-        say(color(line, ("1;31" if "WILL FAIL" in line else "1;33" if "risky" in line else "1;32")) if i == 0 else line)
     say(header.replace("`", ""))
     if items:
         say(table_terminal(items))
@@ -1161,10 +831,7 @@ def show(res, fixed=False, cfg=None):
     meta = (f"{res['seconds']}s · ${res['cost']:.3f} at list price (counts against your Claude plan, "
             f"or billed with API billing)" + (" · cached, no tokens used" if res.get("cached") else ""))
     say(color(meta, "2"))
-    full = "\n".join(csync_lines[:2] + [f"  {h}" for h in (res.get("csync") or {}).get("inherited", [])][:200])
-    suffix = ".csync" if res.get("phase") == "CSync checks" else ""
-    path = write_report(res["name"], res["branch"], res["head"] + suffix, (full + "\n\n" if full else "") + header,
-                        items, res["summary"], meta)
+    path = write_report(res["name"], res["branch"], res["head"], header, items, res["summary"], meta)
     say(color(f"Report: {path}", "2"))
 
 
@@ -1178,30 +845,16 @@ def ask(question):
         return None  # no terminal (for example a VS Code push)
 
 
-def csync_blocking(res, cfg):
-    """CSync failures that stop the push. Certain checks (migration heads, imports, state schema,
-    app.config) always do; confirmed pattern hits only when csync.block is true, because in the
-    12-commit replay they raised false alarms on 5 of 8 commits that passed CSync."""
-    patterns = cfg.get("csync", {}).get("block", False)
-    return [it for it in res["items"] if it["source"] == "csync-check" and it["valid"]
-            and it["need_to_fix"] == "yes" and it["severity"] in ("critical", "major")
-            and (it.get("certain") or patterns) and not is_fixed(it)]
-
-
 def is_fixed(it):
     return str(it.get("resolved", "")).startswith("Yes")
 
 
 def blocking(res, cfg):
     block_sev = set(cfg.get("block_on", ["critical"]))
-    # The AI review's own CSync flags are advisory: in the 12-PR backtest none matched a
-    # real CSync failure. The CSync pre-push checks (source csync-check) block instead.
-    csync_ok = cfg.get("block_on_csync", False)
-    return bool(csync_blocking(res, cfg)) or any(
+    return any(
         it["valid"] and it["need_to_fix"] == "yes" and
-        ((it["severity"] in block_sev and (csync_ok or it.get("category") != "csync"))
-         or (it["source"] == "gitleaks" and cfg.get("block_on_secrets", True)))
-        for it in res["items"] if it["source"] not in ("earlier push", "csync-check") and not is_fixed(it))
+        (it["severity"] in block_sev or (it["source"] == "gitleaks" and cfg.get("block_on_secrets", True)))
+        for it in res["items"] if it["source"] != "earlier push" and not is_fixed(it))
 
 
 def commit_fixes(repo, res, before_dirty, message="fix: address pre-push review findings"):
@@ -1339,6 +992,11 @@ def fix_and_commit(repo, cfg, res, can_fix, message):
         say(color("The repo's checks failed after fixing, so nothing was committed or pushed. "
                   "The fixes are in your working tree: check `git diff`.", "1;31"))
         return 1, None
+    if str(res.get("post_fix_check", "")).startswith("none") and not fcfg.get("commit_without_check", False):
+        say(color("This repo has no lint/type check pushguard could run, so the fixes were not committed. "
+                  "They are in your working tree: check `git diff`, commit, then push again. "
+                  "(Set fix.post_fix_command to the repo's check to have fixes committed for you.)", "1;33"))
+        return 1, None
     sha = commit_fixes(repo, res, before_dirty, message)
     if not sha:
         say(color("Could not commit the fixes (see above). They are in your working tree.", "1;31"))
@@ -1358,27 +1016,11 @@ def gate(res, cfg, what):
 
 
 def run_push_pipeline(repo, cfg, base, local_sha, mode, branch, push, can_fix):
-    """Phase 1 CSync: check -> fix -> check again. Phase 2 review: review -> verify -> fix.
-    Phase 3: push.mode manual stops after committing fixes; auto pushes the fixed branch. Then watch CodeRabbit."""
+    """Phase 1 review: scanners -> Claude review -> verify -> fix and commit.
+    Phase 2 push: push.mode manual stops after committing fixes; auto pushes the fixed branch. Then watch CodeRabbit."""
     head, commits = local_sha, []
-    if csync_on(repo, cfg) and csync_files(repo, base, head, cfg.get("default_branch", "origin/main")):
-        say(color(f"━━ Phase 1/3 · CSync pre-push checks · {base[:9]}..{head[:9]}", "1"))
-        cs = csync_round(repo, cfg, base, head, branch, mode)
-        show(cs, cfg=cfg)
-        code, sha = fix_and_commit(repo, cfg, cs, can_fix, "fix: clear CSync pre-push findings")
-        if code:
-            return code
-        if sha:
-            head = sha
-            commits.append(sha)
-            say(color("  running the CSync checks again on the fixed code…", "2"))
-            cs = csync_round(repo, cfg, base, head, branch, mode + ", after fixing")
-            show(cs, cfg=cfg)
-        code = gate(cs, cfg, "CSync")
-        if code:
-            return code
-    say(color(f"━━ Phase 2/3 · code review · {base[:9]}..{head[:9]}", "1"))
-    res = stage_review(repo, cfg, base, head, mode, branch, with_csync=False)
+    say(color(f"━━ Phase 1/2 · code review · {base[:9]}..{head[:9]}", "1"))
+    res = stage_review(repo, cfg, base, head, mode, branch)
     if res:
         res["repo"] = str(repo)
         show(res, cfg=cfg)
@@ -1392,7 +1034,7 @@ def run_push_pipeline(repo, cfg, base, local_sha, mode, branch, push, can_fix):
         code = gate(res, cfg, "review")
         if code:
             return code
-    say(color("━━ Phase 3/3 · push", "1"))
+    say(color("━━ Phase 2/2 · push", "1"))
     remember_reviewed(repo, branch, head)
     if not commits:
         start_coderabbit_watch(repo, cfg, push, local_sha, branch)
@@ -1513,16 +1155,19 @@ OLD_HOOK_MARK = "# ai-reviewer pre-push hook"
 
 
 def cmd_install_hook(args, cfg):
-    """For repos that do not use simple-git-hooks: add a pre-push hook that runs the reviewer
-    and then any pre-push hook the repo already had (kept as pre-push.before-pushguard)."""
+    """Only needed when the global hook is not installed: add a pre-push hook to this repo that runs
+    pushguard and then any pre-push hook the repo already had (kept as pre-push.before-pushguard)."""
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
+    local_path = git(repo, "config", "--local", "--get", "core.hooksPath", check=False)
+    if local_path:
+        say(f"{repo.name} sets its own hooks folder ({local_path}, for example husky), so the global pushguard "
+            f"hook is skipped there. Add this line to its pre-push hook:\n"
+            f"  /usr/bin/env python3 \"{Path(__file__).resolve()}\" hook \"$@\" || exit 1")
+        return 0
     hooks = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks"
     hook = hooks / "pre-push"
     if hook.exists() and (HOOK_MARK in hook.read_text() or OLD_HOOK_MARK in hook.read_text()):
         say(f"Already installed in {repo.name}.")
-        return 0
-    if hook.exists() and "SIMPLE_GIT_HOOKS_RC" in hook.read_text():
-        say(f"{repo.name} uses simple-git-hooks: ./install.sh already covers it, nothing to add.")
         return 0
     old = hooks / "pre-push.before-pushguard"
     if hook.exists():
@@ -1571,8 +1216,7 @@ def cmd_report(args, cfg):
         return 0
     say(f"Reports for {branch} (newest first), in {folder}:")
     for f in files[:10]:
-        kind = ("CodeRabbit" if f.name.endswith(".coderabbit.md") else
-                "CSync checks" if f.name.endswith(".csync.md") else "code review")
+        kind = "CodeRabbit" if f.name.endswith(".coderabbit.md") else "code review"
         say(f"  {time.strftime('%Y-%m-%d %H:%M', time.localtime(f.stat().st_mtime))}  {kind:<12} {f.name}")
     if shutil.which("open"):
         run(["open", str(files[0])], check=False)
@@ -1594,12 +1238,12 @@ def cmd_toggle(args, cfg):
             DISABLED_FLAG.unlink()
         say("pushguard is ON for: " + ", ".join(cfg.get("enabled_repos", [])) + ".")
     else:
-        hooked = os.environ.get("SIMPLE_GIT_HOOKS_RC", "").endswith("hooks_rc.sh")
+        hooks_path = run(["git", "config", "--global", "--get", "core.hooksPath"], check=False).stdout.strip()
+        hooked = Path(hooks_path).expanduser().resolve() == (HOME_DIR / "hooks").resolve() if hooks_path else False
         say(f"pushguard: {'OFF (pushguard on to enable)' if DISABLED_FLAG.exists() else 'ON'}; "
-            f"shell hook {'installed' if hooked else 'NOT installed in this shell (run ./install.sh)'}; "
+            f"hook {'installed for every repo' if hooked else 'NOT installed globally (run ./install.sh)'}; "
             f"fix.mode {cfg.get('fix', {}).get('mode')}, after_fix {cfg.get('fix', {}).get('after_fix')}, "
-            f"push.mode {push_mode(cfg)}, "
-            f"csync.block {cfg.get('csync', {}).get('block')}")
+            f"push.mode {push_mode(cfg)}")
     return 0
 
 
@@ -1611,7 +1255,7 @@ def cmd_hook(args, cfg):
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     if not repo_enabled(repo, cfg):
         return 0
-    default_branch = cfg.get("default_branch", "origin/main")
+    default_branch = cfg["default_branch"] = detect_default_branch(repo, cfg)
     head_now = git(repo, "rev-parse", "HEAD")
     status = 0
     for line in sys.stdin.read().splitlines():
@@ -1643,32 +1287,13 @@ def cmd_hook(args, cfg):
     return status
 
 
-def cmd_csync_only(repo, cfg, base, head, mode, branch):
-    """Only the CSync pre-push checks: no Claude calls, no tokens. Pattern hits are unconfirmed."""
-    candidates, certain, info = stage_csync(repo, cfg, base, head, cfg.get("default_branch", "origin/main"))
-    items = certain + candidates
-    for it in certain:
-        it.update(valid=True, need_to_fix="yes", resolved="No (not fixed yet)")
-    for it in candidates:
-        it.update(valid=True, need_to_fix="check", resolved="-")
-    res = {"name": repo_name(repo), "branch": branch, "base": base, "head": head, "mode": mode + ", CSync only",
-           "files": csync_files(repo, base, head, cfg.get("default_branch", "origin/main")), "items": items,
-           "summary": "CSync checks only. Pattern hits are candidates: read each one (need to fix = check), or run "
-                      "pushguard to have Claude confirm them.", "scanner_status": {}, "csync": info,
-           "cost": 0.0, "seconds": 0, "cached": False, "repo": str(repo)}
-    show(res, cfg=cfg)
-    return 1 if any(it.get("certain") for it in items) else 0
-
-
 def cmd_review(args, cfg):
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     head = git(repo, "rev-parse", args.head or "HEAD")
     branch = args.branch or git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    base, mode = plan_manual_range(repo, head, cfg.get("default_branch", "origin/main"), args.base, args.full)
-    if args.csync:
-        return cmd_csync_only(repo, cfg, base, head, mode, branch)
-    res = stage_review(repo, cfg, base, head, mode, branch, use_cache=not args.no_cache,
-                       with_csync=not args.no_csync)
+    cfg["default_branch"] = detect_default_branch(repo, cfg)
+    base, mode = plan_manual_range(repo, head, cfg["default_branch"], args.base, args.full)
+    res = stage_review(repo, cfg, base, head, mode, branch, use_cache=not args.no_cache)
     if res is None:
         return 0
     if args.json_out:
@@ -1710,19 +1335,17 @@ def main():
     r.add_argument("--base", help="review against this ref")
     r.add_argument("--full", action="store_true", help="review the whole branch against main")
     r.add_argument("--fix", action="store_true", help="fix confirmed issues without asking")
-    r.add_argument("--csync", action="store_true", help="only the CSync pre-push checks (no Claude, no tokens)")
     r.add_argument("--head", help=argparse.SUPPRESS)
     r.add_argument("--branch", help=argparse.SUPPRESS)
     r.add_argument("--no-cache", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--json-out", help=argparse.SUPPRESS)
     r.add_argument("--default-branch", help=argparse.SUPPRESS)
-    r.add_argument("--no-csync", action="store_true", help=argparse.SUPPRESS)
     w = sub.add_parser("watch", help=argparse.SUPPRESS)
     w.add_argument("--remote")
     w.add_argument("--branch")
     w.add_argument("--sha")
     sub.add_parser("report", help="open the newest report for this branch")
-    sub.add_parser("install-hook", help="add the hook to this repo (repos without simple-git-hooks)")
+    sub.add_parser("install-hook", help="add the hook to this repo only (when the global hook is not used)")
     sub.add_parser("uninstall-hook", help="remove that hook from this repo")
     for name in ("on", "off", "status"):
         sub.add_parser(name, help=f"turn the reviewer {name}" if name != "status" else "show whether it is on")

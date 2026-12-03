@@ -1,0 +1,24 @@
+#!/bin/sh
+# pushguard global git hook (git config --global core.hooksPath points at this folder).
+# pre-push: run pushguard, then the repo's own pre-push hook.
+# Every other hook: run the repo's own hook unchanged, so nothing the repo set up is lost.
+name=$(basename "$0")
+here=$(cd "$(dirname "$0")" && pwd)
+repo_hook="$(git rev-parse --git-common-dir 2>/dev/null)/hooks/$name"
+
+if [ "$name" = "pre-push" ]; then
+  input=$(cat)
+  if [ "${PUSHGUARD_SKIP:-0}" != "1" ] && [ "${PUSHGUARD_NESTED:-0}" != "1" ]; then
+    printf '%s\n' "$input" | /usr/bin/env python3 "$here/../pushguard.py" hook "$@" || exit 1
+  fi
+  if [ -x "$repo_hook" ]; then
+    # PUSHGUARD_NESTED stops an older shell setup (SIMPLE_GIT_HOOKS_RC) from running pushguard twice.
+    printf '%s\n' "$input" | PUSHGUARD_NESTED=1 "$repo_hook" "$@" || exit 1
+  fi
+  exit 0
+fi
+
+if [ -x "$repo_hook" ]; then
+  exec "$repo_hook" "$@"
+fi
+exit 0

@@ -2,13 +2,11 @@
   "enabled_repos": [
     "*"
   ],
-  "default_branch": "origin/main",
+  "default_branch": "auto",
   "rules_files": [
     ".coderabbit.yaml"
   ],
-  "extra_rules_files": [
-    "rules/csync_checks.md"
-  ],
+  "extra_rules_files": [],
   "exclude": [],
   "max_diff_chars": 120000,
   "claude": {
@@ -21,8 +19,13 @@
   "verify": true,
   "fix": {
     "mode": "auto",
-    "post_fix_command": "./scripts/verify.sh --changed",
-    "after_fix": "commit"
+    "post_fix_command": "auto",
+    "after_fix": "commit",
+    "commit_without_check": false,
+    "protected_paths": [
+      ".github/*",
+      "CODEOWNERS"
+    ]
   },
   "scanners": {
     "gitleaks": true,
@@ -34,25 +37,6 @@
   ],
   "block_on_secrets": true,
   "fail_open": true,
-  "block_on_csync": false,
-  "csync": {
-    "repos": [
-      "*"
-    ],
-    "enabled": true,
-    "block": false,
-    "main_status": true,
-    "import_check": true,
-    "max_candidates": 40,
-    "protected_paths": [
-      "scripts/*",
-      "docker/start.sh",
-      ".github/*",
-      "CODEOWNERS"
-    ],
-    "extra_patterns": [],
-    "extra_known_strings": []
-  },
   "coderabbit_watch": {
     "enabled": true,
     "timeout_minutes": 30
